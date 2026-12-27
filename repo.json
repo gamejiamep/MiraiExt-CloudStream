@@ -1,0 +1,7 @@
+{
+  "name": "MiraiExt Fix",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/gamejiamep/MiraiExt-CloudStream/builds/plugins.json"
+  ]
+}
