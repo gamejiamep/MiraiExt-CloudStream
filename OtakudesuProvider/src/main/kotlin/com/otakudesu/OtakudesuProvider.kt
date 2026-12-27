@@ -14,7 +14,7 @@ import org.json.JSONObject
 import org.jsoup.nodes.Element
 
 class OtakudesuProvider : MainAPI() {
-    override var mainUrl            = "https://otakudesu.blog"
+    override var mainUrl            = "https://otakudesu.host"
     override var name               = "Otakudesu"
     override val hasMainPage        = true
     override var lang               = "id"
