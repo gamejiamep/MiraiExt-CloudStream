@@ -29,6 +29,7 @@ class OtakudesuProvider : MainAPI() {
         private val episodeNumRegex = Regex("""Episode\s*(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
         private val yearRegex       = Regex("""\b(19|20)\d{2}\b""")
 
+        
         fun getType(t: String): TvType = when {
             t.contains("OVA", true) || t.contains("Special", true) -> TvType.OVA
             t.contains("Movie", true)                              -> TvType.AnimeMovie
