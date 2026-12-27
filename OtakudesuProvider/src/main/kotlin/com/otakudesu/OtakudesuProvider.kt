@@ -182,24 +182,25 @@ class OtakudesuProvider : MainAPI() {
 
 
 
-    override suspend fun loadLinks(
+              override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val doc        = app.get(data).document
-        val scriptData = doc.select("script")
-            .firstOrNull { it.data().contains("admin-ajax") && it.data().contains("action") }
-            ?.data() ?: ""
+        val doc = app.get(data, headers = mapOf("User-Agent" to UA)).document
 
-        val nonceAction = Regex("""data\s*:\s*\{action\s*:\s*["']([^"']+)["']""").find(scriptData)
-            ?.groupValues?.get(1)
-            ?: Regex("""action\s*:\s*["']([a-f0-9]{32})["']""").find(scriptData)?.groupValues?.get(1)
-        val embedAction = Regex("""nonce[^,]*,\s*action\s*:\s*["']([a-f0-9]{32})["']""")
-            .find(scriptData)?.groupValues?.get(1)
+        val allScripts = doc.select("script").joinToString("\n") { it.data() }
+        val actionMatches = Regex("""action\s*:\s*["']([a-zA-Z0-9_-]{10,40})["']""")
+            .findAll(allScripts)
+            .map { it.groupValues[1] }
+            .distinct()
+            .toList()
 
-        // Mirror streams
+        val nonceAction = actionMatches.getOrNull(1) ?: actionMatches.getOrNull(0)
+        val embedAction = actionMatches.getOrNull(0)
+
+        // 1. Ambil dari Mirror Stream (AJAX)
         if (nonceAction != null && embedAction != null) {
             val nonce = fetchNonce(nonceAction, data)
             if (nonce != null) {
@@ -209,13 +210,22 @@ class OtakudesuProvider : MainAPI() {
             }
         }
 
-        // Downloads
+        // 2. Fallback: Cek langsung iframe aktif di halaman jika AJAX gagal
+        doc.select("#pembed iframe, .responsive-embed iframe, .player-embed iframe").forEach { iframe ->
+            val src = iframe.attr("src").trim()
+            if (src.startsWith("http")) {
+                extractDirectOrFallback(src, "Default", data, subtitleCallback, callback)
+            }
+        }
+
+        // 3. Ambil dari bagian Download (khusus host yang didukung langsung seperti Krakenfiles, Pixeldrain, Mp4upload, dll)
         doc.select(".download ul li").amap { li ->
             val quality = li.selectFirst("strong")?.text()?.trim() ?: ""
             li.select("a[href]").amap { a ->
                 val href = a.attr("href").trim().takeIf { it.startsWith("http") } ?: return@amap
-                val finalUrl = runCatching { app.get(href, referer = "$mainUrl/").url }
-                    .getOrDefault(href)
+                val finalUrl = runCatching {
+                    app.get(href, referer = "$mainUrl/", headers = mapOf("User-Agent" to UA)).url
+                }.getOrDefault(href)
                 loadFixedExtractor(finalUrl, quality, data, subtitleCallback, callback)
             }
         }
@@ -223,24 +233,22 @@ class OtakudesuProvider : MainAPI() {
         return true
     }
 
-
-
     private fun ajaxHeaders(referer: String) = mapOf(
-        "Content-Type"     to "application/x-www-form-urlencoded",
+        "Content-Type"     to "application/x-www-form-urlencoded; charset=UTF-8",
         "User-Agent"       to UA,
         "Referer"          to referer,
+        "Origin"           to mainUrl,
         "X-Requested-With" to "XMLHttpRequest"
     )
 
     private suspend fun fetchNonce(nonceAction: String, referer: String): String? =
         runCatching {
-            mapper.readTree(
-                app.post(
-                    "$mainUrl/wp-admin/admin-ajax.php",
-                    headers = ajaxHeaders(referer),
-                    data    = mapOf("action" to nonceAction)
-                ).text
-            )?.get("data")?.asText()?.takeIf { it.isNotBlank() }
+            val res = app.post(
+                "$mainUrl/wp-admin/admin-ajax.php",
+                headers = ajaxHeaders(referer),
+                data    = mapOf("action" to nonceAction)
+            ).text
+            mapper.readTree(res)?.get("data")?.asText()?.takeIf { it.isNotBlank() }
         }.getOrNull()
 
     private suspend fun resolveStream(
@@ -264,13 +272,12 @@ class OtakudesuProvider : MainAPI() {
         val q  = token.get("q")?.asText() ?: ""
 
         val embedB64 = runCatching {
-            mapper.readTree(
-                app.post(
-                    "$mainUrl/wp-admin/admin-ajax.php",
-                    headers = ajaxHeaders(referer),
-                    data    = mapOf("id" to id, "i" to i, "q" to q, "nonce" to nonce, "action" to embedAction)
-                ).text
-            )?.get("data")?.asText()
+            val res = app.post(
+                "$mainUrl/wp-admin/admin-ajax.php",
+                headers = ajaxHeaders(referer),
+                data    = mapOf("id" to id, "i" to i, "q" to q, "nonce" to nonce, "action" to embedAction)
+            ).text
+            mapper.readTree(res)?.get("data")?.asText()
         }.getOrNull()?.takeIf { it.isNotBlank() } ?: return
 
         val iframeHtml = runCatching {
@@ -282,7 +289,45 @@ class OtakudesuProvider : MainAPI() {
             ?: iframeHtml.trim().takeIf { it.startsWith("http") }
             ?: return
 
-        loadFixedExtractor(embedUrl, q, referer, subtitleCallback, callback)
+        extractDirectOrFallback(embedUrl, q, referer, subtitleCallback, callback)
+    }
+
+    private suspend fun extractDirectOrFallback(
+        embedUrl: String,
+        qualityHint: String,
+        referer: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        // Coba bongkar langsung isi iframe (berguna untuk Desustream / Ondesu / player internal)
+        val directFound = runCatching {
+            val embedDoc = app.get(embedUrl, referer = referer, headers = mapOf("User-Agent" to UA)).text
+            val videoRegex = Regex("""["'](https?://[^"']+\.(?:mp4|m3u8)[^"']*)["']""", RegexOption.IGNORE_CASE)
+            val matches = videoRegex.findAll(embedDoc).map { it.groupValues[1] }.distinct().toList()
+            if (matches.isNotEmpty()) {
+                matches.forEach { videoUrl ->
+                    callback(
+                        newExtractorLink(
+                            source = "Otakudesu Direct",
+                            name   = "Otakudesu ($qualityHint)",
+                            url    = videoUrl,
+                            type   = if (videoUrl.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                        ) {
+                            this.referer = embedUrl
+                            this.quality = parseQuality(qualityHint, videoUrl)
+                            this.headers = mapOf("User-Agent" to UA)
+                        }
+                    )
+                }
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+
+        if (!directFound) {
+            loadFixedExtractor(embedUrl, qualityHint, referer, subtitleCallback, callback)
+        }
     }
 
     private suspend fun loadFixedExtractor(
